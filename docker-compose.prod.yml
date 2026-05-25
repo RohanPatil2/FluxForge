@@ -1,0 +1,221 @@
+---
+# FluxForge MLOps Pipeline — PRODUCTION overrides
+#
+# Apply on top of the base stack:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# What this file adds / changes:
+#   1.  API connects to PgBouncer instead of Postgres directly.
+#   2.  PgBouncer service for connection pooling.
+#   3.  Strict CPU + memory resource limits on every service so no single
+#       container can starve the others.
+#   4.  Rolling (start-first) update strategy for zero-downtime deploys.
+#   5.  3× API replicas (vs 2× in dev).
+
+services:
+
+  # ── FluxForge API ──────────────────────────────────────────────────────────
+  api:
+    restart: always
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      # Route through PgBouncer — transaction pool mode
+      DATABASE_URL: postgresql+asyncpg://fluxforge:fluxforge@pgbouncer:5432/fluxforge
+      REDIS_URL: redis://redis:6379/0
+      AIRFLOW_API_URL: http://airflow-webserver:8080
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    command:
+      - gunicorn
+      - app.main:app
+      - --config
+      - gunicorn.conf.py
+    deploy:
+      replicas: 3
+      update_config:
+        parallelism: 1        # roll out one container at a time
+        delay: 10s
+        order: start-first    # new replica must pass health check before old stops
+        failure_action: rollback
+        monitor: 30s
+      rollback_config:
+        parallelism: 1
+        delay: 5s
+        order: stop-first
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── PgBouncer ──────────────────────────────────────────────────────────────
+  pgbouncer:
+    image: pgbouncer/pgbouncer:1.23.1
+    restart: always
+    environment:
+      # The official image reads these to auto-generate pgbouncer.ini when
+      # no config file is mounted; we override with our own config instead.
+      PGBOUNCER_AUTH_TYPE: md5
+    volumes:
+      - ./docker/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./docker/pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "6432:5432"     # expose on a non-standard host port to avoid clash
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U fluxforge"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M    # PgBouncer is extremely lightweight
+        reservations:
+          cpus: "0.05"
+          memory: 32M
+    networks:
+      - fluxforge-net
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgres:
+    restart: always
+    environment:
+      POSTGRES_USER: fluxforge
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-fluxforge}"  # override via env file in prod
+    command:
+      # Tune Postgres for container workloads:
+      #   max_connections reduced because PgBouncer multiplexes for us
+      #   shared_buffers ≈ 25% of memory limit (2G × 0.25 = 512M)
+      #   effective_cache_size ≈ 75% of memory limit
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500   # log slow queries ≥ 500 ms
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    restart: always
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1"
+      - --maxmemory
+      - "384mb"
+      - --maxmemory-policy
+      - allkeys-lru     # evict least-recently-used keys when full
+      - --loglevel
+      - warning
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+
+  # ── Nginx ──────────────────────────────────────────────────────────────────
+  nginx:
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          cpus: "0.05"
+          memory: 32M
+
+  # ── MLflow ─────────────────────────────────────────────────────────────────
+  mlflow:
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+  # ── Airflow webserver ───────────────────────────────────────────────────────
+  airflow-webserver:
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  # ── Airflow scheduler ───────────────────────────────────────────────────────
+  # The scheduler is single-process and CPU-sensitive; give it a full core.
+  airflow-scheduler:
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 256M
+
+  # ── Airflow Celery workers ──────────────────────────────────────────────────
+  # Workers run actual ML jobs — sandboxed so they cannot eat all RAM/CPU
+  # and starve the API containers.
+  airflow-worker:
+    restart: always
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "2.0"   # ML tasks can be CPU-intensive; cap at 2 cores each
+          memory: 3G    # sklearn + pandas can use significant RAM
+        reservations:
+          cpus: "0.5"
+          memory: 512M

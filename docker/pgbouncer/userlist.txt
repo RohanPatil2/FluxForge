@@ -1,0 +1,9 @@
+; PgBouncer user list.
+; Format: "username" "password"
+;
+; In production, replace the plain-text password with the md5 hash:
+;   echo -n "passwordusername" | md5sum → "md5" + hash
+; e.g. echo -n "fluxforgefluxforge" | md5sum → md5<hash>
+;
+; The password here must match POSTGRES_PASSWORD in docker-compose.yml.
+"fluxforge" "fluxforge"

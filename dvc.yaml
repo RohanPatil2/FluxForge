@@ -1,0 +1,49 @@
+# DVC pipeline definition — FluxForge MLOps
+# Run with: dvc repro
+stages:
+  ingest:
+    cmd: python scripts/dvc_ingest.py
+    deps:
+      - scripts/dvc_ingest.py
+    outs:
+      - data/raw/dataset.csv
+
+  validate:
+    cmd: python scripts/dvc_validate.py
+    deps:
+      - scripts/dvc_validate.py
+      - data/raw/dataset.csv
+    outs:
+      - data/validated/dataset.csv
+
+  train:
+    cmd: python scripts/dvc_train.py
+    deps:
+      - scripts/dvc_train.py
+      - data/validated/dataset.csv
+    params:
+      - params.yaml:
+          - train.n_estimators
+          - train.max_depth
+          - train.test_size
+          - train.random_state
+    outs:
+      - models/model.joblib
+      - models/scaler.joblib
+    metrics:
+      - metrics/train_metrics.json:
+          cache: false
+
+  evaluate:
+    cmd: python scripts/dvc_evaluate.py
+    deps:
+      - scripts/dvc_evaluate.py
+      - data/validated/dataset.csv
+      - models/model.joblib
+      - models/scaler.joblib
+    metrics:
+      - metrics/eval_metrics.json:
+          cache: false
+    plots:
+      - metrics/confusion_matrix.csv:
+          cache: false

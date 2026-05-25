@@ -1,0 +1,8 @@
+# DVC pipeline hyperparameters
+# Change these values and run `dvc repro` to trigger a new experiment run.
+train:
+  n_estimators: 100
+  max_depth: 10
+  min_samples_split: 5
+  test_size: 0.2
+  random_state: 42
